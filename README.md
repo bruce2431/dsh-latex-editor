@@ -5,7 +5,7 @@
 ## 安装
 
 ```sh
-dsh plugin --profile web add dsh-latex-editor
+dsh plugin --profile web add github:bruce2431/dsh-latex-editor
 ```
 
 装完重启一次 `dsh web`，左侧栏出现 LaTeX 编辑器图标。

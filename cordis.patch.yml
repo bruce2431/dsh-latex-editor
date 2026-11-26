@@ -1,6 +1,4 @@
 - insert:
     - id: dsh-latex-editor
-      name: '@codeagent/dsh-latex-editor'
+      name: dsh-latex-editor
       config: {}
-- id: ui-sidebar-browser
-  disabled: false
