@@ -1,0 +1,5 @@
+tex/
+tex-setup.exe
+tex-setup.exe.part
+__pycache__/
+*.pyc

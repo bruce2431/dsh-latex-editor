@@ -1,0 +1,9 @@
+node_modules/
+.claude/
+.trash/
+card/pdf/backend/tex/
+card/pdf/backend/tex-setup.exe
+card/pdf/backend/tex-setup.exe.part
+card/pdf/backend/__pycache__/
+**/__pycache__/
+*.pyc

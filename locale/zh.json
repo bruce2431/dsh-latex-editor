@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "LaTeX 编辑器",
+    "description": "把工作区 .claude/preview/pdf 卡片接进 dsh：左侧栏面板 + 右侧浏览器 tab。"
+  }
+}
