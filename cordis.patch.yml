@@ -1,4 +1,4 @@
 - insert:
     - id: dsh-latex-editor
-      name: dsh-latex-editor
+      name: '@bruce2431/dsh-latex-editor'
       config: {}

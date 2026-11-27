@@ -47,7 +47,7 @@ interface HostContext {
   effect(callback: () => () => void, label?: string): void
 }
 
-export const name = 'dsh-latex-editor'
+export const name = '@bruce2431/dsh-latex-editor'
 
 export const inject = ['webServer', 'workspaceRegistry']
 

@@ -1,5 +1,5 @@
 {
-  "name": "dsh-latex-editor",
+  "name": "@bruce2431/dsh-latex-editor",
   "version": "0.1.0",
   "description": "在 dsh 左侧栏读书稿、写 LaTeX、看 PDF：项目目录页 + 下沉编辑区 + 右侧 PDF 预览。",
   "type": "module",

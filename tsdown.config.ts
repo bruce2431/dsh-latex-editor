@@ -8,7 +8,7 @@
  */
 import type { UserConfig } from 'tsdown'
 
-const PLUGIN_ID = '@codeagent/dsh-latex-editor'
+const PLUGIN_ID = '@bruce2431/dsh-latex-editor'
 
 const host: UserConfig = {
   name: PLUGIN_ID,

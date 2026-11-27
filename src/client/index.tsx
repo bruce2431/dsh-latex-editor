@@ -792,7 +792,7 @@ function installStyles(ctx: ClientContext): void {
     const existing = document.querySelector<HTMLStyleElement>(`style[${STYLE_ATTR}="${STYLE_ID}"]`)
     const tag = existing ?? document.createElement('style')
     tag.setAttribute(STYLE_ATTR, STYLE_ID)
-    tag.setAttribute('data-plugin', '@codeagent/dsh-latex-editor')
+    tag.setAttribute('data-plugin', '@bruce2431/dsh-latex-editor')
     if (tag.textContent !== styles) tag.textContent = styles
     if (existing === null) document.head.appendChild(tag)
     return () => {
