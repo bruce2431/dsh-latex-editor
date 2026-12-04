@@ -5,10 +5,23 @@
  * 编辑区读写 `<书稿>/<texName>`（/latex-editor/read|write），
  * PDF 预览复用插件自带卡片 card/pdf 的 iframe。
  *
- * 约束：不 import 任何 dsh Client 内部包，React / react/jsx-runtime 由
- * 浏览器模块表提供；样式走 styles.ts 字符串；只用主题别名 token。
+ * 约束：除 React 与 dsh 浏览器模块表内的公开模块（react-dom、
+ * @deepseek-ai/dsh-client-ui-primitives）外，不 import dsh Client 内部包；
+ * 样式走 styles.ts 字符串；只用主题别名 token。
  */
-import { useEffect, useRef, useState } from 'react'
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ComponentType,
+  type MouseEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from 'react'
+import { createPortal } from 'react-dom'
+import { IconChevronDownOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import { styles } from './styles'
 
 // ---------------- 类型（结构化子集，不依赖 dsh 包） ----------------
@@ -19,6 +32,7 @@ interface SlotRegistration {
   key?: string
   order?: number
   label?: string | (() => string)
+  children?: Record<string, { kind: 'single' | 'keyed' | 'list' | 'chain'; scope?: 'root' | 'session' | 'session-maybe' }>
   inject?: () => Record<string, unknown>
 }
 
@@ -27,14 +41,94 @@ interface SlotsService {
   register(options: SlotRegistration, component: unknown): unknown
 }
 
+interface SessionReference {
+  readonly sessionId: string
+  release(): void
+}
+
+interface SessionSummary {
+  id: string
+  title?: string
+  displayTitle: string
+  cwd?: string
+  origin?: string
+  running: boolean
+  blank: boolean
+  updatedAt: number
+  retainedBy?: Record<string, number>
+}
+
+interface SessionListState {
+  ids: string[]
+  byId: Record<string, SessionSummary>
+  phase: string
+}
+
+interface WorkspaceViewItem {
+  workspaceId: string
+  path: string
+  title: string
+  sessionIds: readonly string[]
+}
+
+interface WorkspaceSnapshot {
+  items: readonly WorkspaceViewItem[]
+  archivedSessionIds: readonly string[]
+}
+
+interface SessionsService {
+  retain(target: string, options: { source: string; signal?: AbortSignal }): SessionReference
+  create(opts?: { workspaceId?: string; cwd?: string }): Promise<string>
+}
+
+interface SessionProviderProps {
+  session: SessionReference | undefined
+  empty?: () => ReactNode
+  children: ReactNode
+}
+
+type UseSessionsHook = <T>(selector: (state: SessionListState) => T) => T
+type UseWorkspacesHook = <T>(selector: (state: WorkspaceSnapshot) => T) => T
+
+interface MainSlotProps {
+  renderSlot?: (key: string, owner: Record<string, unknown>) => ReactNode
+  SessionProvider?: ComponentType<SessionProviderProps>
+  useSessions?: UseSessionsHook
+  useWorkspaces?: UseWorkspacesHook
+  sessionsService?: SessionsService
+}
+
+interface LatexConversationSlotProps {
+  sessionId: string
+  expanded?: boolean
+  useSession: <T>(
+    selector: (s: {
+      blank: boolean
+      awaitingFirstTurn: boolean
+      running: boolean
+      promptAttempted: boolean
+      openState: string
+    }) => T,
+  ) => T
+  useConversation: <T>(selector: (s: { activeTargets: ReadonlySet<unknown> }) => T) => T
+  useSessions: UseSessionsHook
+  renderFactorySlot: (
+    name: string,
+    props: Record<string, unknown>,
+    opts?: { slots?: Record<string, ComponentType<Record<string, unknown>>> },
+  ) => ReactNode
+}
+
 interface ClientContext {
   slots: SlotsService
+  sessions: SessionsService
   effect(fn: () => void | (() => void), label?: string): void
 }
 
-export const inject = ['slots']
+export const inject = ['slots', 'sessions']
 
 const PANEL_ID = 'latex-editor'
+const CONV_SLOT = 'latex-editor.conversation'
 const STYLE_ATTR = 'data-plugin-css'
 const STYLE_ID = 'dsh-latex-editor'
 const STORE_KEY = 'dsh-latex-editor:workspace'
@@ -49,6 +143,13 @@ interface WorkspaceItem {
 }
 
 type Phase = 'loading' | 'ready' | 'error' | 'empty'
+type PreviewCard = 'pdf' | 'log'
+
+interface SourceMark {
+  l0: number
+  l1: number
+  msg: string
+}
 
 interface BookItem {
   name: string
@@ -58,6 +159,46 @@ interface BookItem {
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+function pathMatchesBook(targetPath: string, currentBook: string): boolean {
+  if (currentBook === '') return false
+  if (targetPath === '') return true
+  const norm = targetPath.replace(/\\/g, '/').replace(/^\/+/, '')
+  return norm === currentBook || norm.startsWith(`${currentBook}/`)
+}
+
+function normalizeDirPath(p: string | undefined): string {
+  if (p === undefined || p === '') return ''
+  const norm = p.replace(/\\/g, '/').replace(/\/+$/, '')
+  if (/^[A-Za-z]:($|\/)/.test(norm) || norm.startsWith('//')) {
+    return norm.toLowerCase()
+  }
+  return norm
+}
+
+function sessionDisplayName(session: SessionSummary): string {
+  if (typeof session.title === 'string' && session.title.trim() !== '') return session.title
+  if (session.blank) return '新会话'
+  return session.displayTitle || session.id
+}
+
+function parseMarks(raw: unknown): SourceMark[] {
+  if (!Array.isArray(raw)) return []
+  const out: SourceMark[] = []
+  for (const item of raw) {
+    const rec = asRecord(item)
+    if (rec === null) continue
+    const l0 = typeof rec.l0 === 'number' ? Math.floor(rec.l0) : Number.parseInt(String(rec.l0 ?? ''), 10)
+    const l1 = typeof rec.l1 === 'number' ? Math.floor(rec.l1) : Number.parseInt(String(rec.l1 ?? ''), 10)
+    if (!Number.isFinite(l0) || l0 < 1) continue
+    out.push({
+      l0,
+      l1: Number.isFinite(l1) && l1 >= l0 ? l1 : l0,
+      msg: typeof rec.msg === 'string' ? rec.msg : '',
+    })
+  }
+  return out
 }
 
 function readStoredWorkspace(): string {
@@ -241,9 +382,508 @@ function DocGlyph(): JSX.Element {
   )
 }
 
+// ---------------- 内嵌 dsh 输入栏与小对话窗口 ----------------
+
+function CollapsedViews(): ReactNode {
+  return null
+}
+
+function FixedChatConversationView(props: Record<string, unknown>): ReactNode {
+  const renderSlot = props.renderSlot as ((key: string, owner: Record<string, unknown>) => ReactNode) | undefined
+  if (typeof renderSlot !== 'function') return null
+  return <>{renderSlot('conversation.session', { view: 'chat' })}</>
+}
+
+function LatexConversationSlotPanel({ expanded = false, renderFactorySlot }: LatexConversationSlotProps): ReactNode {
+  // 收起/展开都走同一套非 hero 布局：输入栏固定在底部，位置与收起态完全一致
+  return renderFactorySlot(
+    'conversation.content',
+    { variant: 'embedded', phase: 'active', hero: false },
+    { slots: { views: expanded ? FixedChatConversationView : CollapsedViews } },
+  )
+}
+
+// ---------------- 输入栏内的会话下拉（占用 dsh 的 conversation.input.left 槽） ----------------
+
+interface DockSnapshot {
+  sessionId: string
+  workspacePath: string
+  expanded: boolean
+}
+
+interface DockActions {
+  select(sessionId: string): void
+  create(expand: boolean): Promise<void>
+}
+
+const EMPTY_DOCK: DockSnapshot = { sessionId: '', workspacePath: '', expanded: false }
+let dockSnapshot: DockSnapshot = EMPTY_DOCK
+let dockActions: DockActions | null = null
+const dockListeners = new Set<() => void>()
+
+function getDockSnapshot(): DockSnapshot {
+  return dockSnapshot
+}
+
+function subscribeDock(listener: () => void): () => void {
+  dockListeners.add(listener)
+  return () => {
+    dockListeners.delete(listener)
+  }
+}
+
+function setDockSnapshot(next: DockSnapshot): void {
+  if (
+    next.sessionId === dockSnapshot.sessionId &&
+    next.workspacePath === dockSnapshot.workspacePath &&
+    next.expanded === dockSnapshot.expanded
+  ) {
+    return
+  }
+  dockSnapshot = next
+  for (const listener of dockListeners) listener()
+}
+
+function setDockActions(actions: DockActions | null): void {
+  dockActions = actions
+}
+
+function collectWorkspaceSessions(
+  state: SessionListState,
+  archived: ReadonlySet<string>,
+  targetDir: string,
+): SessionSummary[] {
+  if (targetDir === '') return []
+  const list: SessionSummary[] = []
+  for (const id of state.ids) {
+    const s = state.byId[id]
+    if (s === undefined) continue
+    if (s.origin === 'subagent') continue
+    if (archived.has(s.id)) continue
+    if (normalizeDirPath(s.cwd) !== targetDir) continue
+    list.push(s)
+  }
+  list.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+  return list
+}
+
+interface InputLeftSlotProps {
+  sessionId?: string
+  useSessions?: UseSessionsHook
+  useWorkspaces?: UseWorkspacesHook
+}
+
+/** 占用 `conversation.input.left`：只在 LaTeX 面板的会话输入栏里渲染会话选择器。 */
+interface MenuPlacement {
+  left: number
+  bottom: number
+  width: number
+}
+
+function LatexInputSessionControl(props: InputLeftSlotProps): ReactNode {
+  const useSessions = props.useSessions as UseSessionsHook
+  const useWorkspaces = props.useWorkspaces as UseWorkspacesHook
+  const sessionsState = useSessions((s) => s)
+  const archivedSessionIds = useWorkspaces((w) => w.archivedSessionIds)
+  const snapshot = useSyncExternalStore(subscribeDock, getDockSnapshot, getDockSnapshot)
+  const [open, setOpen] = useState(false)
+  const [placement, setPlacement] = useState<MenuPlacement | null>(null)
+  const [creating, setCreating] = useState(false)
+  const wrapRef = useRef<HTMLDivElement | null>(null)
+  const menuRef = useRef<HTMLDivElement | null>(null)
+
+  const archivedSet = useMemo(() => new Set(archivedSessionIds), [archivedSessionIds])
+  const targetDir = normalizeDirPath(snapshot.workspacePath)
+  // 与 dsh 会话列表一致：空会话只展示当前这一个，其余占位不列
+  const sessions = useMemo(
+    () =>
+      collectWorkspaceSessions(sessionsState, archivedSet, targetDir).filter(
+        (s) => !s.blank || s.id === snapshot.sessionId,
+      ),
+    [sessionsState, archivedSet, targetDir, snapshot.sessionId],
+  )
+
+  useEffect(() => {
+    if (!open) return
+
+    function place(): void {
+      const anchor = wrapRef.current
+      if (anchor === null) return
+      const rect = anchor.getBoundingClientRect()
+      if (rect.width === 0 && rect.height === 0) return
+      const width = Math.min(280, Math.max(200, window.innerWidth * 0.78))
+      const left = Math.min(Math.max(8, rect.left), Math.max(8, window.innerWidth - width - 8))
+      setPlacement({ left, bottom: window.innerHeight - rect.top + 10, width })
+    }
+
+    function onPointerDown(event: globalThis.PointerEvent): void {
+      const target = event.target
+      if (!(target instanceof Node)) return
+      const anchor = wrapRef.current
+      const menu = menuRef.current
+      if ((anchor !== null && anchor.contains(target)) || (menu !== null && menu.contains(target))) return
+      setOpen(false)
+    }
+
+    function onKeyDown(event: globalThis.KeyboardEvent): void {
+      if (event.key === 'Escape') setOpen(false)
+    }
+
+    place()
+    window.addEventListener('resize', place)
+    window.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('resize', place)
+      window.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [open])
+
+  useEffect(() => {
+    setOpen(false)
+  }, [snapshot.sessionId])
+
+  if (snapshot.sessionId === '' || props.sessionId !== snapshot.sessionId) return null
+
+  const activeSession = sessionsState.byId[snapshot.sessionId]
+  const label = activeSession !== undefined ? sessionDisplayName(activeSession) : '会话'
+  const actions = dockActions
+
+  return (
+    <div className="le-chat-slot" ref={wrapRef}>
+      <button
+        type="button"
+        className="le-chat-chip"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        title={`选择发送到哪个会话（仅限 ${snapshot.workspacePath}）`}
+        onClick={() => {
+          setOpen((v) => !v)
+        }}
+      >
+        {activeSession?.running && <span className="le-chat-running" aria-hidden="true" />}
+        <span className="le-chat-session-label">{label}</span>
+        <span className={open ? 'le-chat-caret le-chat-caret-open' : 'le-chat-caret'} aria-hidden="true">
+          <IconChevronDownOutlineRegular size={14} />
+        </span>
+      </button>
+      {open &&
+        placement !== null &&
+        createPortal(
+          <div
+            ref={menuRef}
+            className="le-chat-dropdown"
+            role="listbox"
+            style={{
+              position: 'fixed',
+              left: placement.left,
+              bottom: placement.bottom,
+              width: placement.width,
+              maxWidth: 'none',
+            }}
+          >
+            <div className="le-chat-dropdown-list">
+              {sessions.length === 0 ? (
+                <div className="le-chat-dropdown-empty">当前目录暂无会话</div>
+              ) : (
+                sessions.map((item) => {
+                  const isSelected = item.id === snapshot.sessionId
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="option"
+                      aria-selected={isSelected}
+                      className={`le-chat-dropdown-item${isSelected ? ' selected' : ''}`}
+                      onClick={() => {
+                        setOpen(false)
+                        actions?.select(item.id)
+                      }}
+                    >
+                      {item.running && <span className="le-chat-running" aria-hidden="true" />}
+                      <span className="le-chat-dropdown-title">{sessionDisplayName(item)}</span>
+                      <span className="le-chat-dropdown-meta">{isSelected ? '当前' : formatAge(item.updatedAt)}</span>
+                    </button>
+                  )
+                })
+              )}
+            </div>
+            <div className="le-chat-dropdown-foot">
+              <button
+                type="button"
+                className="le-chat-dropdown-item"
+                disabled={creating || actions === null}
+                onClick={() => {
+                  if (actions === null) return
+                  setOpen(false)
+                  setCreating(true)
+                  void actions.create(snapshot.expanded).catch(() => {}).finally(() => {
+                    setCreating(false)
+                  })
+                }}
+              >
+                <span className="le-chat-dropdown-title">{creating ? '新建会话中…' : '+ 新建该目录会话'}</span>
+              </button>
+            </div>
+          </div>,
+          document.body,
+        )}
+    </div>
+  )
+}
+
+// 展开窗口默认高度；拖到「两倍底栏高度」以下即折叠
+const DEFAULT_CHAT_HEIGHT = 560
+
+interface LatexChatDockProps {
+  workspaceId: string
+  workspacePath: string
+  sessionsService: SessionsService
+  renderSlot: (key: string, owner: Record<string, unknown>) => ReactNode
+  SessionProvider: ComponentType<SessionProviderProps>
+  useSessions: UseSessionsHook
+  useWorkspaces: UseWorkspacesHook
+}
+
+function LatexChatDock({
+  workspaceId,
+  workspacePath,
+  sessionsService,
+  renderSlot,
+  SessionProvider,
+  useSessions,
+  useWorkspaces,
+}: LatexChatDockProps): JSX.Element {
+  const sessionsState = useSessions((s) => s)
+  const archivedSessionIds = useWorkspaces((w) => w.archivedSessionIds)
+  const [selectedByWorkspace, setSelectedByWorkspace] = useState<Record<string, string>>({})
+  const [expanded, setExpanded] = useState(false)
+  const [chatHeight, setChatHeight] = useState(DEFAULT_CHAT_HEIGHT)
+  const resizeRef = useRef<{ startY: number; startHeight: number; minHeight: number } | null>(null)
+  const [creating, setCreating] = useState(false)
+  const creatingRef = useRef(false)
+  const [createError, setCreateError] = useState('')
+  const [retained, setRetained] = useState<{ sessionId: string; ref: SessionReference } | null>(null)
+  const actionRef = useRef<Pick<DockActions, 'select' | 'create'>>({
+    select: () => {},
+    create: () => Promise.resolve(),
+  })
+
+  const targetDir = normalizeDirPath(workspacePath)
+  const archivedSet = useMemo(() => new Set(archivedSessionIds), [archivedSessionIds])
+
+  const matchingSessions = useMemo(
+    () => collectWorkspaceSessions(sessionsState, archivedSet, targetDir),
+    [sessionsState, archivedSet, targetDir],
+  )
+
+  const explicitSessionId = selectedByWorkspace[workspaceId] ?? ''
+  const activeSession = useMemo(() => {
+    if (explicitSessionId !== '') {
+      const hit = matchingSessions.find((s) => s.id === explicitSessionId)
+      if (hit !== undefined) return hit
+    }
+    const mainActive = matchingSessions.find((s) => (s.retainedBy?.mainView ?? 0) > 0)
+    if (mainActive !== undefined) return mainActive
+    const nonBlank = matchingSessions.find((s) => !s.blank)
+    return nonBlank ?? matchingSessions[0]
+  }, [explicitSessionId, matchingSessions])
+
+  const activeSessionId = activeSession?.id ?? ''
+
+  // 按选中会话 retain / release，确保作用域内 dsh 输入栏与对话窗口拥有有效 SessionReference。
+  useEffect(() => {
+    if (activeSessionId === '') {
+      setRetained(null)
+      return
+    }
+    const ac = new AbortController()
+    const ref = sessionsService.retain(activeSessionId, { source: 'latexEditor', signal: ac.signal })
+    setRetained({ sessionId: activeSessionId, ref })
+    return () => {
+      ac.abort()
+      ref.release()
+      setRetained((cur) => (cur?.ref === ref ? null : cur))
+    }
+  }, [sessionsService, activeSessionId])
+
+  // 切换工作区时清掉旧的创建错误
+  useEffect(() => {
+    setCreateError('')
+  }, [workspaceId])
+
+  // 把当前选中的会话/展开态发布给输入栏里的会话选择器
+  useEffect(() => {
+    setDockSnapshot({ sessionId: activeSessionId, workspacePath, expanded })
+    return () => {
+      setDockSnapshot(EMPTY_DOCK)
+    }
+  }, [activeSessionId, workspacePath, expanded])
+
+  // 选择器在模块级槽里，动作通过稳定引用转给本组件
+  actionRef.current = {
+    select: (id) => {
+      setSelectedByWorkspace((prev) => ({ ...prev, [workspaceId]: id }))
+    },
+    create: (expand) => createWorkspaceSession(expand),
+  }
+
+  useEffect(() => {
+    setDockActions({
+      select: (id) => {
+        actionRef.current.select(id)
+      },
+      create: (expand) => actionRef.current.create(expand),
+    })
+    return () => {
+      setDockActions(null)
+    }
+  }, [])
+
+  async function createWorkspaceSession(expandAfter: boolean): Promise<void> {
+    if (creatingRef.current || workspacePath === '') return
+    // 已有空会话时直接复用，避免反复点「新建」堆出占位会话
+    const blank = matchingSessions.find((s) => s.blank)
+    if (blank !== undefined) {
+      setSelectedByWorkspace((prev) => ({ ...prev, [workspaceId]: blank.id }))
+      if (expandAfter) setExpanded(true)
+      return
+    }
+    creatingRef.current = true
+    setCreating(true)
+    setCreateError('')
+    try {
+      const newId = await sessionsService.create({ workspaceId, cwd: workspacePath })
+      setSelectedByWorkspace((prev) => ({ ...prev, [workspaceId]: newId }))
+      if (expandAfter) setExpanded(true)
+    } catch (error) {
+      setCreateError(errorText(error))
+    } finally {
+      creatingRef.current = false
+      setCreating(false)
+    }
+  }
+
+  function handleBodyClick(event: MouseEvent<HTMLDivElement>): void {
+    if (expanded) return
+    const target = event.target
+    if (!(target instanceof Element)) return
+    if (
+      target.closest(
+        'button, a, input, select, textarea, [role="button"], [role="menuitem"], [role="option"], [data-composer-overlay]',
+      ) !== null
+    ) {
+      return
+    }
+    if (target.closest('[data-composer-card]') !== null) {
+      setExpanded(true)
+    }
+  }
+
+  const activeReference = retained !== null && retained.sessionId === activeSessionId ? retained.ref : undefined
+
+  function onResizeStart(event: ReactPointerEvent<HTMLDivElement>): void {
+    event.preventDefault()
+    const win = event.currentTarget.parentElement
+    const startHeight = win !== null ? win.getBoundingClientRect().height : chatHeight
+    // 折叠阈值 = 两倍底栏高度（底栏 = dsh 输入框卡片 + 4px 净空）
+    const card = win?.querySelector('[data-composer-card]')
+    const cardHeight = card instanceof HTMLElement ? card.getBoundingClientRect().height : 0
+    const minHeight = cardHeight > 0 ? cardHeight * 2 + 8 : 224
+    resizeRef.current = { startY: event.clientY, startHeight, minHeight }
+    event.currentTarget.setPointerCapture(event.pointerId)
+  }
+
+  function onResizeMove(event: ReactPointerEvent<HTMLDivElement>): void {
+    const drag = resizeRef.current
+    if (drag === null) return
+    const next = drag.startHeight + (drag.startY - event.clientY)
+    if (next <= drag.minHeight) {
+      resizeRef.current = null
+      setExpanded(false)
+      return
+    }
+    const ed = event.currentTarget.parentElement?.parentElement
+    const max = ed !== null && ed !== undefined ? ed.getBoundingClientRect().height - 8 : next
+    setChatHeight(Math.min(next, max))
+  }
+
+  function onResizeEnd(event: ReactPointerEvent<HTMLDivElement>): void {
+    resizeRef.current = null
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId)
+    }
+  }
+
+  return (
+    <div
+      className={expanded ? 'le-chat-window' : 'le-chat-dock'}
+      style={expanded ? { height: chatHeight } : undefined}
+    >
+      {expanded && (
+        <div
+          className="le-chat-resize"
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="拖动调整对话窗口高度"
+          onPointerDown={onResizeStart}
+          onPointerMove={onResizeMove}
+          onPointerUp={onResizeEnd}
+          onPointerCancel={onResizeEnd}
+        />
+      )}
+      {expanded && (
+        <button
+          type="button"
+          className="le-chat-collapse"
+          title="收起为底部输入栏"
+          aria-label="收起为底部输入栏"
+          onClick={() => {
+            setExpanded(false)
+          }}
+        >
+          <IconChevronDownOutlineRegular size={16} />
+        </button>
+      )}
+
+      {createError !== '' && <div className="le-note error">创建会话失败：{createError}</div>}
+
+      <div className="le-chat-body" onClick={handleBodyClick}>
+        {activeSessionId === '' ? (
+          <div
+            className="le-chat-empty-bar"
+            role="button"
+            tabIndex={0}
+            onClick={() => {
+              void createWorkspaceSession(true)
+            }}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault()
+                void createWorkspaceSession(true)
+              }
+            }}
+          >
+            <span>当前目录暂无会话，点击新建并开始对话</span>
+            <span className="le-btn le-sm le-primary">{creating ? '创建中…' : '+ 新建会话'}</span>
+          </div>
+        ) : (
+          <SessionProvider
+            session={activeReference}
+            empty={() => <div className="le-note">正在连接会话…</div>}
+          >
+            {renderSlot(CONV_SLOT, { expanded })}
+          </SessionProvider>
+        )}
+      </div>
+    </div>
+  )
+}
+
 // ---------------- 入口 1：主面板 ----------------
 
-function MainPanel(): JSX.Element {
+function MainPanel(props: MainSlotProps): JSX.Element {
   const [workspaces, setWorkspaces] = useState<WorkspaceItem[] | null>(null)
   const [workspaceId, setWorkspaceId] = useState<string>(() => readStoredWorkspace())
   const [phase, setPhase] = useState<Phase>('loading')
@@ -265,12 +905,28 @@ function MainPanel(): JSX.Element {
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle')
   const [saveError, setSaveError] = useState('')
   const [previewWidth, setPreviewWidth] = useState<number>(() => readStoredPreview())
+  const [activeCard, setActiveCard] = useState<PreviewCard>('pdf')
+  const [hasCompileError, setHasCompileError] = useState(false)
+  const [marks, setMarks] = useState<SourceMark[]>([])
   const workspaceIdRef = useRef(workspaceId)
   const bodyRef = useRef<HTMLDivElement | null>(null)
   const gutterRef = useRef<HTMLDivElement | null>(null)
+  const editorRef = useRef<HTMLTextAreaElement | null>(null)
+  const markLayerRef = useRef<HTMLDivElement | null>(null)
+  const frameRef = useRef<HTMLIFrameElement | null>(null)
+  const pendingCardInitRef = useRef<{ card: PreviewCard; payload: Record<string, unknown> } | null>(null)
+  const initSentRef = useRef(false)
   workspaceIdRef.current = workspaceId
   const previewWidthRef = useRef(previewWidth)
   previewWidthRef.current = previewWidth
+  const activeCardRef = useRef(activeCard)
+  activeCardRef.current = activeCard
+  const bookRef = useRef(book)
+  bookRef.current = book
+  const fileRef = useRef(file)
+  fileRef.current = file
+  const sourceRef = useRef(source)
+  sourceRef.current = source
 
   // 工作区列表：当前选中失效时回落第一个。
   useEffect(() => {
@@ -355,8 +1011,13 @@ function MainPanel(): JSX.Element {
     }
   }, [workspaceId, retryToken])
 
-  // 进入项目：读该书稿主 .tex 源码。
+  // 进入项目：读该书稿主 .tex 源码，并复位卡片与报错标记。
   useEffect(() => {
+    setActiveCard('pdf')
+    setHasCompileError(false)
+    setMarks([])
+    pendingCardInitRef.current = null
+    initSentRef.current = false
     if (book === '' || workspaceId === '') {
       setSource('')
       setFile('')
@@ -386,11 +1047,115 @@ function MainPanel(): JSX.Element {
     }
   }, [book, workspaceId])
 
+  function dispatchCardInit(): void {
+    if (initSentRef.current) return
+    const frameWin = frameRef.current?.contentWindow
+    if (frameWin == null) return
+    const card = activeCardRef.current
+    const pending = pendingCardInitRef.current
+    const currentBook = bookRef.current
+    const payload =
+      pending !== null && pending.card === card
+        ? pending.payload
+        : currentBook !== ''
+          ? { book: currentBook, path: `${currentBook}/${fileRef.current || 'main.tex'}` }
+          : {}
+    initSentRef.current = true
+    try {
+      frameWin.postMessage({ type: 'floria-wk-card-init', card, payload }, '*')
+    } catch {
+      // 帧已卸载
+    }
+  }
+
+  function switchPreviewCard(next: PreviewCard, payload?: Record<string, unknown>): void {
+    const currentBook = bookRef.current
+    const initPayload =
+      payload ??
+      (currentBook === '' ? {} : { book: currentBook, path: `${currentBook}/${fileRef.current || 'main.tex'}` })
+    pendingCardInitRef.current = { card: next, payload: initPayload }
+    if (next === activeCardRef.current) {
+      initSentRef.current = false
+      dispatchCardInit()
+      return
+    }
+    initSentRef.current = false
+    setActiveCard(next)
+  }
+
+  function jumpToLine(rawLine: number): void {
+    const el = editorRef.current
+    if (el === null || !Number.isFinite(rawLine) || rawLine < 1) return
+    const lines = sourceRef.current.split('\n')
+    const target = Math.min(Math.max(1, Math.floor(rawLine)), lines.length)
+    let startOffset = 0
+    for (let i = 0; i < target - 1; i++) {
+      startOffset += lines[i].length + 1
+    }
+    const endOffset = startOffset + lines[target - 1].length
+    el.focus()
+    el.setSelectionRange(startOffset, endOffset)
+    const lineHeight = 21
+    const padTop = 10
+    const y = padTop + (target - 1) * lineHeight
+    const nextTop = Math.max(0, y - el.clientHeight / 2 + lineHeight / 2)
+    el.scrollTop = nextTop
+    if (gutterRef.current !== null) gutterRef.current.scrollTop = nextTop
+    if (markLayerRef.current !== null) markLayerRef.current.scrollTop = nextTop
+  }
+
+  // 卡片桥（pdf / log ↔ 宿主）：切卡（floria-wk-card-switch）、就绪初始化（ready）、跳行（src-open）、标红（src-mark）。
+  useEffect(() => {
+    function onMessage(event: MessageEvent): void {
+      const frameWin = frameRef.current?.contentWindow
+      if (frameWin == null || event.source !== frameWin) return
+      const data = asRecord(event.data)
+      if (data === null) return
+
+      if (data.type === 'floria-wk-card-switch') {
+        const target = data.card === 'log' ? 'log' : data.card === 'pdf' ? 'pdf' : null
+        if (target === null) return
+        if (target === 'log') setHasCompileError(true)
+        switchPreviewCard(target, asRecord(data.payload) ?? undefined)
+        return
+      }
+
+      if (data.type !== 'floria-pv-event') return
+      const ev = typeof data.ev === 'string' ? data.ev : ''
+      if (ev === 'ready') {
+        dispatchCardInit()
+        return
+      }
+      if (ev === 'src-open') {
+        const targetPath = typeof data.path === 'string' ? data.path : ''
+        if (!pathMatchesBook(targetPath, bookRef.current)) return
+        const line = typeof data.line === 'number' ? data.line : Number(data.line)
+        if (Number.isFinite(line) && line >= 1) jumpToLine(line)
+        return
+      }
+      if (ev === 'src-mark') {
+        const targetPath = typeof data.path === 'string' ? data.path : ''
+        if (!pathMatchesBook(targetPath, bookRef.current)) return
+        const nextMarks = parseMarks(data.marks)
+        setMarks(nextMarks)
+        setHasCompileError(nextMarks.length > 0)
+      }
+    }
+    window.addEventListener('message', onMessage)
+    return () => {
+      window.removeEventListener('message', onMessage)
+    }
+  }, [])
+
   const selected = workspaces?.find((item) => item.id === workspaceId)
   const current = books.find((item) => item.name === book)
   const inProject = book !== '' && current !== undefined
   const cardSrc =
-    backendUrl === '' || book === '' ? '' : `${backendUrl}/pdf/index.html#/p/${encodeURIComponent(book)}`
+    backendUrl === '' || book === ''
+      ? ''
+      : activeCard === 'log'
+        ? `${backendUrl}/log/index.html`
+        : `${backendUrl}/pdf/index.html#/p/${encodeURIComponent(book)}`
   const keyword = search.trim().toLowerCase()
   const visibleBooks = keyword === '' ? books : books.filter((item) => item.name.toLowerCase().includes(keyword))
   const lineCount = source === '' ? 1 : source.split('\n').length
@@ -452,8 +1217,9 @@ function MainPanel(): JSX.Element {
   }
 
   function syncScroll(event: { currentTarget: HTMLTextAreaElement }): void {
-    const gutter = gutterRef.current
-    if (gutter !== null) gutter.scrollTop = event.currentTarget.scrollTop
+    const top = event.currentTarget.scrollTop
+    if (gutterRef.current !== null) gutterRef.current.scrollTop = top
+    if (markLayerRef.current !== null) markLayerRef.current.scrollTop = top
   }
 
   function handleEditorKey(event: { key: string; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean; preventDefault(): void; currentTarget: HTMLTextAreaElement }): void {
@@ -679,30 +1445,63 @@ function MainPanel(): JSX.Element {
                 <div className="le-gutter" ref={gutterRef}>
                   <pre>{numbers}</pre>
                 </div>
-                <textarea
-                  className="le-text"
-                  value={source}
-                  spellCheck={false}
-                  wrap="off"
-                  placeholder={loadState === 'loading' ? '读取源码…' : ''}
-                  onChange={(event) => {
-                    setSource(event.target.value)
-                    setDirty(true)
-                    setSaveState('idle')
-                  }}
-                  onScroll={(event) => {
-                    syncScroll(event)
-                  }}
-                  onKeyDown={(event) => {
-                    handleEditorKey(event)
-                  }}
-                />
+                <div className="le-code-wrap">
+                  <div className="le-marks" ref={markLayerRef} aria-hidden="true">
+                    <div className="le-marks-inner" style={{ height: lineCount * 21 + 40 }}>
+                      {marks.map((mark, index) => (
+                        <div
+                          key={`${mark.l0}-${mark.l1}-${index}`}
+                          className="le-mark-line"
+                          style={{
+                            top: 10 + (mark.l0 - 1) * 21,
+                            height: Math.max(1, mark.l1 - mark.l0 + 1) * 21,
+                          }}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                  <textarea
+                    ref={editorRef}
+                    className="le-text"
+                    value={source}
+                    spellCheck={false}
+                    wrap="off"
+                    placeholder={loadState === 'loading' ? '读取源码…' : ''}
+                    onChange={(event) => {
+                      setSource(event.target.value)
+                      setDirty(true)
+                      setSaveState('idle')
+                    }}
+                    onScroll={(event) => {
+                      syncScroll(event)
+                    }}
+                    onKeyDown={(event) => {
+                      handleEditorKey(event)
+                    }}
+                  />
+                </div>
               </div>
               {loadState === 'error' && (
                 <div className="le-statusbar error" title={loadError}>
                   读取源码失败：{loadError}
                 </div>
               )}
+              {selected !== undefined &&
+                props.sessionsService !== undefined &&
+                props.renderSlot !== undefined &&
+                props.SessionProvider !== undefined &&
+                props.useSessions !== undefined &&
+                props.useWorkspaces !== undefined && (
+                  <LatexChatDock
+                    workspaceId={selected.id}
+                    workspacePath={selected.path}
+                    sessionsService={props.sessionsService}
+                    renderSlot={props.renderSlot}
+                    SessionProvider={props.SessionProvider}
+                    useSessions={props.useSessions}
+                    useWorkspaces={props.useWorkspaces}
+                  />
+                )}
             </div>
             <div
               className={`le-drag${dragging ? ' dragging' : ''}`}
@@ -724,10 +1523,14 @@ function MainPanel(): JSX.Element {
             />
             <div className="le-pane le-preview" style={{ width: `${previewWidth}%` }}>
               <iframe
+                ref={frameRef}
                 key={cardSrc}
                 className="le-frame"
-                title={`${current.name} PDF`}
+                title={activeCard === 'log' ? `${current.name} 编译日志` : `${current.name} PDF`}
                 src={cardSrc}
+                onLoad={() => {
+                  dispatchCardInit()
+                }}
               />
             </div>
           </div>
@@ -803,10 +1606,14 @@ function installStyles(ctx: ClientContext): void {
 
 // ---------------- 入口 ----------------
 
-/** 注册左侧栏面板（图标 + 主面板）；幂等由 slots.inject 负责。 */
+/** 注册左侧栏面板（图标 + 主面板 + 内嵌会话槽）；幂等由 slots.inject 负责。 */
 export function apply(ctx: ClientContext): void {
   if (typeof document === 'undefined') return
   installStyles(ctx)
+
+  function MainPanelEntry(slotProps: MainSlotProps): JSX.Element {
+    return <MainPanel {...slotProps} sessionsService={ctx.sessions} />
+  }
 
   ctx.slots.inject('sidebar.panellist', () =>
     ctx.slots.register(
@@ -825,8 +1632,31 @@ export function apply(ctx: ClientContext): void {
       {
         name: 'main',
         key: PANEL_ID,
+        children: {
+          [CONV_SLOT]: { kind: 'single', scope: 'session' },
+        },
       },
-      MainPanel,
+      MainPanelEntry,
+    ),
+  )
+
+  ctx.slots.inject(CONV_SLOT, () =>
+    ctx.slots.register(
+      {
+        name: CONV_SLOT,
+      },
+      LatexConversationSlotPanel,
+    ),
+  )
+
+  // 会话选择器挂进 dsh 输入栏保留的工具行槽位（左组），只在 LaTeX 面板的输入栏里出现。
+  ctx.slots.inject('conversation.input.left', () =>
+    ctx.slots.register(
+      {
+        name: 'conversation.input.left',
+        id: 'latex-editor.session-select',
+      },
+      LatexInputSessionControl,
     ),
   )
 }

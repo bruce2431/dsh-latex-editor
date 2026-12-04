@@ -7,6 +7,7 @@
  */
 export const styles = `
 .le-root {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -297,6 +298,7 @@ export const styles = `
 
 /* 下沉区：无边框，靠内阴影与背景下沉 */
 .le-editor {
+  position: relative;
   flex: 1;
   min-width: 0;
   border: 0;
@@ -308,7 +310,53 @@ export const styles = `
 .le-preview {
   flex: none;
   min-width: 0;
-  background: #fff;
+  background: var(--dsw-alias-bg-base);
+}
+
+.le-cardbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+}
+
+.le-cardtab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.le-cardtab:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+.le-cardtab.active {
+  border-color: var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+  font-weight: 500;
+}
+
+.le-card-errdot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #c94f4f;
 }
 
 .le-drag {
@@ -393,9 +441,38 @@ export const styles = `
   line-height: inherit;
 }
 
-.le-text {
+.le-code-wrap {
+  position: relative;
   flex: 1;
   min-width: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+.le-marks {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.le-marks-inner {
+  position: relative;
+  width: 100%;
+}
+
+.le-mark-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  background: rgba(201, 79, 79, 0.14);
+  border-left: 2px solid #c94f4f;
+}
+
+.le-text {
+  position: relative;
+  z-index: 1;
+  width: 100%;
   height: 100%;
   padding: 10px 12px 10px 8px;
   border: 0;
@@ -435,8 +512,9 @@ export const styles = `
 }
 
 .le-frame {
+  flex: 1;
+  min-height: 0;
   width: 100%;
-  height: 100%;
   border: 0;
   background: #fff;
 }
@@ -471,5 +549,256 @@ export const styles = `
 
 .le-mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+/* ---------- 编辑区内底部 dsh 输入栏与小对话窗口 ---------- */
+
+/* 输入栏形态：不加任何背景/边框，只露出 dsh 原生输入栏本身 */
+.le-chat-dock {
+  position: relative;
+  z-index: 20;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  padding: 0 4px 4px;
+}
+
+/* 展开态：底部通栏面板盖在编辑区上，输入栏与收起时同一位置同一宽度 */
+.le-chat-window {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100% - 8px);
+  padding: 0 4px 4px;
+  border-radius: 12px 12px 0 0;
+  background: var(--dsw-alias-bg-base);
+  box-shadow: 0 -10px 34px rgba(0, 0, 0, 0.3);
+}
+
+/* 顶部拖动条：上下拖调整高度，拖到阈值以下折叠 */
+.le-chat-resize {
+  flex: none;
+  height: 10px;
+  margin-top: -2px;
+  cursor: ns-resize;
+  touch-action: none;
+}
+
+.le-chat-resize::after {
+  content: '';
+  display: block;
+  width: 44px;
+  height: 3px;
+  margin: 3px auto 0;
+  border-radius: 2px;
+  background: var(--dsw-alias-border-l2);
+  opacity: 0;
+  transition: opacity 0.15s var(--ds-ease-in-out, ease-in-out);
+}
+
+.le-chat-resize:hover::after {
+  opacity: 1;
+}
+
+/* 窗口右上角的收起箭头（线型 chevron） */
+.le-chat-collapse {
+  position: absolute;
+  top: 12px;
+  right: 10px;
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--dsw-radius-sm, 6px);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  cursor: pointer;
+}
+
+.le-chat-collapse:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+.le-chat-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.le-chat-dock .le-chat-body {
+  flex: none;
+  --dsh-composer-side-clearance: 0px;
+  --dsh-composer-card-max-width: 100%;
+}
+
+.le-chat-window .le-chat-body {
+  flex: 1;
+  border-radius: 0 0 12px 12px;
+  /* 不裁剪：输入栏工具行里的会话下拉要浮到窗口之上 */
+  overflow: visible;
+  --dsh-composer-side-clearance: 0px;
+  --dsh-composer-card-max-width: 100%;
+}
+
+/* 注册进 dsh 输入栏工具行的会话选择器 */
+.le-chat-slot {
+  position: relative;
+  display: inline-flex;
+  min-width: 0;
+}
+
+.le-chat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 200px;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm, 6px);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 13px;
+  line-height: 20px;
+  cursor: pointer;
+}
+
+.le-chat-chip:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+.le-chat-session-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.le-chat-caret {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--dsw-alias-label-secondary);
+  transition: transform 0.15s var(--ds-ease-in-out, ease-in-out);
+}
+
+.le-chat-caret-open {
+  transform: rotate(180deg);
+}
+
+.le-chat-dropdown {
+  position: absolute;
+  left: 0;
+  z-index: 900;
+  display: flex;
+  flex-direction: column;
+  width: 280px;
+  max-width: min(320px, 78vw);
+  max-height: 240px;
+  padding: 4px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-elevated, var(--dsw-alias-bg-base));
+  box-shadow: var(--dsw-elevation-soft, 0 8px 24px rgba(0, 0, 0, 0.2));
+}
+
+.le-chat-dropdown-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.le-chat-dropdown-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.le-chat-dropdown-item:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.le-chat-dropdown-item.selected {
+  background: var(--dsw-alias-interactive-bg-active);
+  font-weight: 500;
+}
+
+.le-chat-dropdown-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.le-chat-dropdown-meta {
+  flex: none;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11px;
+}
+
+.le-chat-dropdown-empty {
+  padding: 10px 8px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  text-align: center;
+}
+
+.le-chat-dropdown-foot {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--dsw-alias-border-l1);
+}
+
+.le-chat-empty-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 12px;
+  background: var(--dsw-specific-input-major, var(--dsw-alias-bg-base));
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.le-chat-empty-bar:hover {
+  border-color: var(--dsw-alias-label-secondary);
+}
+
+.le-chat-running {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--dsw-alias-state-business-primary, #3fa76a);
 }
 `
